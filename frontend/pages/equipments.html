@@ -56,7 +56,7 @@
     <button onclick="closeDialog()">閉じる</button>
 </div>
 
-<script src="../js/api.js"></script>
+<script src="../js/api.js?v=3"></script>
 
 <script>
 
@@ -131,9 +131,21 @@ sortToggle.addEventListener("change", (e) => {
 
 document.getElementById("add-equipment-btn").onclick = openAddDialog;
 
+let inspectionItemsById = {};
+
+function equipmentResultsHaveNg(results) {
+    return (results || []).some((r) => {
+        const item = inspectionItemsById[String(r.item_id)];
+        if (typeof isInspectionValueOutOfSpec === "function") {
+            return isInspectionValueOutOfSpec(r.value, item);
+        }
+        return String(r.value ?? "").toUpperCase() === "NG";
+    });
+}
+
 function getEquipmentBandStyle(eq, isSkipped) {
     if (isSkipped) return "";
-    const hasNG = eq.todaysResults && eq.todaysResults.some(r => String(r.value).toUpperCase() === "NG");
+    const hasNG = equipmentResultsHaveNg(eq.todaysResults);
     const bandColor = hasNG
         ? "#e24a4a"
         : (eq.todaysResults && eq.todaysResults.length > 0 ? "#28a745" : "#dc3545");
@@ -145,7 +157,7 @@ function getEquipmentStatus(eq, isSkipped) {
         return { text: "本日は使用しません", color: "#92400e" };
     }
     if (eq.todaysResults && eq.todaysResults.length > 0) {
-        const hasNG = eq.todaysResults.some(r => String(r.value).toUpperCase() === "NG");
+        const hasNG = equipmentResultsHaveNg(eq.todaysResults);
         if (hasNG) return { text: "NG項目あり", color: "#e24a4a" };
         return { text: "点検済み", color: "#28a745" };
     }
@@ -186,35 +198,54 @@ async function loadEquipments(processId, selectedDate) {
         ? selectedDate
         : null;
 
-    // 設備一覧と、その日の点検結果を一括で並列取得（N+1 回避）
-    const [equipments, resultsFlat] = await Promise.all([
-        fetch(`${API_BASE}/equipments/?process_id=${encodeURIComponent(processId || "")}`).then(r => r.json()),
-        (safeDate && processId)
-            ? fetchInspectionResultsByProcess(processId, safeDate, safeDate)
-            : Promise.resolve([]),
-    ]);
-
-    const resultsByEquipment = {};
-    for (const r of resultsFlat) {
-        const key = String(r.equipment_id);
-        if (!resultsByEquipment[key]) resultsByEquipment[key] = [];
-        resultsByEquipment[key].push(r);
-    }
-
+    let equipments = [];
+    let resultsByEquipment = {};
     let skipIds = new Set();
     let useIds = new Set();
+
     if (safeDate && processId) {
+        const rememberItems = (items) => {
+            inspectionItemsById = {};
+            for (const item of items || []) {
+                inspectionItemsById[String(item.id)] = item;
+            }
+        };
+        const rememberResults = (rows) => {
+            for (const r of rows || []) {
+                const key = String(r.equipment_id);
+                if (!resultsByEquipment[key]) resultsByEquipment[key] = [];
+                resultsByEquipment[key].push(r);
+            }
+        };
         try {
-            await applyAutoSkipFromPreviousDay(processId, safeDate);
-            const [skips, uses] = await Promise.all([
-                fetchEquipmentSkips(processId, safeDate),
-                fetchEquipmentUses(processId, safeDate),
+            // 1リクエストで設備・結果・skip/use を取得（プロキシ往復を削減）
+            const [bundle, itemsFlat] = await Promise.all([
+                fetchDayBundle(processId, safeDate),
+                fetchInspectionItemsByProcess(processId).catch(() => []),
             ]);
-            skipIds = new Set(skips.map(s => String(s.equipment_id)));
-            useIds = new Set(uses.map(u => String(u.equipment_id)));
+            rememberItems((bundle.items || []).concat(itemsFlat || []));
+            equipments = bundle.equipments || [];
+            rememberResults(bundle.results || []);
+            skipIds = new Set((bundle.skips || []).map(s => String(s.equipment_id)));
+            useIds = new Set((bundle.uses || []).map(u => String(u.equipment_id)));
         } catch (e) {
-            console.warn("使用／不使用の取得に失敗", e);
+            console.warn("day_bundle を使えないため個別取得", e);
+            const [eqs, resultsFlat, itemsFlat, skipRows, useRows] = await Promise.all([
+                fetch(`${API_BASE}/equipments/?process_id=${encodeURIComponent(processId)}`).then(r => r.json()),
+                fetchInspectionResultsByProcess(processId, safeDate, safeDate),
+                fetchInspectionItemsByProcess(processId).catch(() => []),
+                fetchEquipmentSkips(processId, safeDate).catch(() => []),
+                fetchEquipmentUses(processId, safeDate).catch(() => []),
+            ]);
+            rememberItems(itemsFlat);
+            equipments = eqs || [];
+            rememberResults(resultsFlat);
+            skipIds = new Set((skipRows || []).map(s => String(s.equipment_id)));
+            useIds = new Set((useRows || []).map(u => String(u.equipment_id)));
         }
+    } else {
+        const res = await fetch(`${API_BASE}/equipments/?process_id=${encodeURIComponent(processId || "")}`);
+        equipments = await res.json();
     }
 
     // 結果を設備に紐づける

@@ -93,7 +93,7 @@
     <button onclick="closeDialog()">閉じる</button>
 </div>
 
-<script src="../js/api.js"></script>
+<script src="../js/api.js?v=3"></script>
 <script src="../js/render_cards.js"></script>
 
 <script>
@@ -256,11 +256,20 @@ async function loadInspectionItemsWithStatus() {
         const card = renderInspectionItemCard(item);
 
         const savedItem = results.find(r => Number(r.item_id) === Number(item.id));
-        const displayValue = savedItem ? savedItem.value : "未点検";
+        const displayValue = savedItem && String(savedItem.value ?? "").trim() !== ""
+            ? savedItem.value
+            : "未点検";
+        const outOfSpec = savedItem && isInspectionValueOutOfSpec(savedItem.value, item);
 
-        card.querySelector(".item-sub").textContent = `結果: ${displayValue}`;
+        card.querySelector(".item-sub").textContent = outOfSpec && item.type === "numeric"
+            ? `結果: ${displayValue}（規格外）`
+            : `結果: ${displayValue}`;
 
-        if (savedItem) {
+        if (outOfSpec) {
+            card.classList.add("numeric-ng");
+            const band = card.querySelector(".item-band");
+            if (band) band.classList.add("numeric-ng");
+        } else if (displayValue !== "未点検") {
             card.classList.add("completed");
         }
 

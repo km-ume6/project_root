@@ -76,7 +76,7 @@
 
 </dialog>
 
-<script src="../js/api.js"></script>
+<script src="../js/api.js?v=3"></script>
 <script>
 // ユーティリティ：ローカル日付を YYYY-MM-DD にする
 function formatLocalDate(d) {
@@ -155,14 +155,24 @@ document.addEventListener("DOMContentLoaded", async () => {
         },
 
         eventMouseEnter: function(info) {
-            const items = info.event.extendedProps.notDone;
-            if (!items || items.length === 0) return;
+            const notDone = info.event.extendedProps.notDone || [];
+            const ngList = info.event.extendedProps.ngList || [];
+            const lines = [
+                ...notDone.map(i => `未点検：${i}`),
+                ...ngList.map(i => `NG：${i}`),
+            ];
+            if (lines.length === 0) return;
 
             const tooltip = document.getElementById("calendar-tooltip");
-            tooltip.innerHTML = items.map(i => `未点検：${i}`).join("<br>");
+            tooltip.innerHTML = lines.join("<br>");
+            tooltip.style.whiteSpace = "nowrap";
             tooltip.style.display = "block";
-            tooltip.style.left = info.jsEvent.pageX + 10 + "px";
-            tooltip.style.top = info.jsEvent.pageY + 10 + "px";
+            tooltip.style.left = info.jsEvent.pageX + 12 + "px";
+            tooltip.style.top = info.jsEvent.pageY + 12 + "px";
+            const rect = tooltip.getBoundingClientRect();
+            if (rect.right > window.innerWidth - 8) {
+                tooltip.style.left = Math.max(8, info.jsEvent.pageX - rect.width - 12) + "px";
+            }
         },
 
         eventMouseLeave: function() {
@@ -256,20 +266,46 @@ async function loadCalendarEventsForRange(rangeStart, rangeEnd) {
     const rangeFrom = formatLocalDate(first);
     const rangeTo = formatLocalDate(last);
 
-    // 設備・点検項目・表示期間の結果を一括で並列取得（N+1 回避）
-    const [equipments, itemsFlat, resultsFlat] = await Promise.all([
-        fetch(`${API_BASE}/equipments/?process_id=${processId}`).then(r => r.json()),
-        fetchInspectionItemsByProcess(processId),
-        fetchInspectionResultsByProcess(processId, rangeFrom, rangeTo),
-    ]);
+    // 新しいAPIは1リクエスト。未対応のサーバーは従来の個別取得に戻す
+    let equipments = [];
+    let itemsFlat = [];
+    let resultsFlat = [];
+    let skips = [];
+    let uses = [];
+    try {
+        const bundle = await fetchCalendarBundle(processId, rangeFrom, rangeTo);
+        if (!bundle || !Array.isArray(bundle.equipments)) {
+            throw new Error("calendar_bundle が使えません");
+        }
+        equipments = bundle.equipments || [];
+        itemsFlat = bundle.items || [];
+        resultsFlat = bundle.results || [];
+        skips = bundle.skips || [];
+        uses = bundle.uses || [];
+    } catch (e) {
+        console.warn("calendar_bundle を使えないため個別取得", e);
+        const loaded = await Promise.all([
+            fetch(`${API_BASE}/equipments/?process_id=${processId}`).then(r => r.json()),
+            fetchInspectionItemsByProcess(processId),
+            fetchInspectionResultsByProcess(processId, rangeFrom, rangeTo),
+            fetchEquipmentSkipsRange(processId, rangeFrom, rangeTo),
+            fetchEquipmentUsesRange(processId, rangeFrom, rangeTo),
+        ]);
+        equipments = loaded[0] || [];
+        itemsFlat = loaded[1] || [];
+        resultsFlat = loaded[2] || [];
+        skips = loaded[3] || [];
+        uses = loaded[4] || [];
+    }
 
     const itemsMap = {};
     for (const eq of equipments) {
-        itemsMap[eq.id] = {};
+        itemsMap[String(eq.id)] = {};
     }
     for (const item of itemsFlat) {
-        if (!itemsMap[item.equipment_id]) itemsMap[item.equipment_id] = {};
-        itemsMap[item.equipment_id][item.id] = {
+        const eqKey = String(item.equipment_id);
+        if (!itemsMap[eqKey]) itemsMap[eqKey] = {};
+        itemsMap[eqKey][String(item.id)] = {
             type: item.type,
             min_value: item.min_value,
             max_value: item.max_value
@@ -286,35 +322,21 @@ async function loadCalendarEventsForRange(rangeStart, rangeEnd) {
 
     const skipByDate = {};
     const useByDate = {};
-    const todayYmd = formatLocalDate(new Date());
-    if (processId && rangeFrom <= todayYmd && todayYmd <= rangeTo) {
-        try {
-            await applyAutoSkipFromPreviousDay(processId, todayYmd);
-        } catch (e) {
-            console.warn("前日未点検の自動スキップに失敗", e);
-        }
-    }
-    try {
-        const [skips, uses] = await Promise.all([
-            fetchEquipmentSkipsRange(processId, rangeFrom, rangeTo),
-            fetchEquipmentUsesRange(processId, rangeFrom, rangeTo),
-        ]);
-        skips.forEach(s => {
-            const d = s.date.split("T")[0];
-            if (!skipByDate[d]) skipByDate[d] = new Set();
-            skipByDate[d].add(String(s.equipment_id));
-        });
-        uses.forEach(u => {
-            const d = u.date.split("T")[0];
-            if (!useByDate[d]) useByDate[d] = new Set();
-            useByDate[d].add(String(u.equipment_id));
-        });
-    } catch (e) {
-        console.warn("使用／不使用（月）の取得に失敗", e);
-    }
+    skips.forEach(s => {
+        const d = String(s.date || "").split("T")[0];
+        if (!d) return;
+        if (!skipByDate[d]) skipByDate[d] = new Set();
+        skipByDate[d].add(String(s.equipment_id));
+    });
+    uses.forEach(u => {
+        const d = String(u.date || "").split("T")[0];
+        if (!d) return;
+        if (!useByDate[d]) useByDate[d] = new Set();
+        useByDate[d].add(String(u.equipment_id));
+    });
 
-    function isResultOK(value) {
-        return String(value).toUpperCase() !== "NG";
+    function isResultOK(value, itemInfo) {
+        return !isInspectionValueOutOfSpec(value, itemInfo);
     }
 
     function getStatusForDay(dateStr, equipments, allResults, itemsMap) {
@@ -336,6 +358,7 @@ async function loadCalendarEventsForRange(rangeStart, rangeEnd) {
 
         let dayHasNG = false;
         const notDoneSet = new Set();
+        const ngSet = new Set();
 
         targets.forEach(eq => {
             const eqIdStr = String(eq.id);
@@ -357,21 +380,25 @@ async function loadCalendarEventsForRange(rangeStart, rangeEnd) {
 
                 eqHasValue = true;
 
-                const itemInfo = itemsMap[eq.id] && itemsMap[eq.id][r.item_id];
+                const itemInfo = itemsMap[String(eq.id)] && itemsMap[String(eq.id)][String(r.item_id)];
                 if (!isResultOK(v, itemInfo)) {
                     eqHasNG = true;
                 }
             });
 
             if (!eqHasValue) notDoneSet.add(eq.name);
-            if (eqHasNG) dayHasNG = true;
+            if (eqHasNG) {
+                dayHasNG = true;
+                ngSet.add(eq.name);
+            }
         });
 
         const notDoneList = Array.from(notDoneSet);
+        const ngList = Array.from(ngSet);
 
-        if (dayHasNG) return { status: "×", notDone: notDoneList };
-        if (notDoneList.length > 0) return { status: "△", notDone: notDoneList };
-        return { status: "〇", notDone: [] };
+        if (dayHasNG) return { status: "×", notDone: notDoneList, ngList };
+        if (notDoneList.length > 0) return { status: "△", notDone: notDoneList, ngList };
+        return { status: "〇", notDone: [], ngList: [] };
     }
 
     const colorMap = {
@@ -385,7 +412,7 @@ async function loadCalendarEventsForRange(rangeStart, rangeEnd) {
 
     for (let d = new Date(first.getTime()); d <= last; d.setDate(d.getDate() + 1)) {
         const dateStr = formatLocalDate(d);
-        const { status, notDone } = getStatusForDay(dateStr, equipments, allResults, itemsMap);
+        const { status, notDone, ngList } = getStatusForDay(dateStr, equipments, allResults, itemsMap);
 
         events.push({
             title: status,
@@ -395,7 +422,8 @@ async function loadCalendarEventsForRange(rangeStart, rangeEnd) {
             backgroundColor: colorMap[status],
             textColor: "black",
             extendedProps: {
-                notDone: notDone
+                notDone: notDone,
+                ngList: ngList
             }
         });
     }

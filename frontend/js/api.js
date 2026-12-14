@@ -1,22 +1,23 @@
-// Coolify 向けの安全な方針:
-// 1. まず /api を same-origin で使う（reverse proxy / same-host 配信を前提）
-// 2. 旧ローカル構成（localhost / 127.0.0.1 で画面:5500 / API:8000）の場合のみ 8000 へフォールバック
-// 3. LAN IP や Coolify デプロイでは同一オリジン /api を優先する
-// 4. どちらでも上書き可能にする
+// Coolify / リバースプロキシ対応:
+// 1. 本番LAN → same-origin の /api
+// 2. ローカル loopback + :5500 → :8000（NSSM 分離構成）
+// 3. ローカル uvicorn 同居（8000/8010）→ 同一オリジン
+// window.__API_BASE__ があれば最優先
 const API_BASE = (() => {
     const override = window.__API_BASE__;
     if (override && String(override).trim()) {
         return String(override).replace(/\/+$/, "");
     }
-
     const hostname = window.location.hostname;
+    const port = window.location.port;
     const isLocalLoopback = ["localhost", "127.0.0.1", "0.0.0.0", "::1"].includes(hostname);
-
-    if (window.location.port === "5500" && isLocalLoopback) {
-        return `${window.location.protocol}//${hostname}:8000/api`;
+    if (!isLocalLoopback) {
+        return "/api";
     }
-
-    return "/api";
+    if (port === "5500") {
+        return `${window.location.protocol}//${hostname}:8000`;
+    }
+    return "";
 })();
 
 
@@ -125,6 +126,26 @@ async function fetchInspectionResultsByProcess(processId, fromYmd, toYmd) {
     return await res.json();
 }
 
+/** カレンダー用：設備・項目・結果・skip/use を1リクエストで取得 */
+async function fetchCalendarBundle(processId, fromYmd, toYmd) {
+    const res = await fetch(
+        `${API_BASE}/equipments/calendar_bundle?process_id=${encodeURIComponent(processId)}` +
+        `&from=${encodeURIComponent(fromYmd)}&to=${encodeURIComponent(toYmd)}`
+    );
+    if (!res.ok) throw new Error("カレンダーデータの取得に失敗しました");
+    return await res.json();
+}
+
+/** 設備一覧用：設備・その日の結果・skip/use を1リクエストで取得 */
+async function fetchDayBundle(processId, dateYmd) {
+    const res = await fetch(
+        `${API_BASE}/equipments/day_bundle?process_id=${encodeURIComponent(processId)}` +
+        `&date=${encodeURIComponent(dateYmd)}`
+    );
+    if (!res.ok) throw new Error("設備一覧データの取得に失敗しました");
+    return await res.json();
+}
+
 /** 工程×日付の「本日使用しない」一覧を取得 */
 async function fetchEquipmentSkips(processId, dateYmd) {
     const res = await fetch(
@@ -198,6 +219,34 @@ async function applyAutoSkipFromPreviousDay(processId, dateYmd) {
         console.warn("auto skip failed", e);
         return { applied_equipment_ids: [] };
     }
+}
+
+/** 規格の上下限。空や "null" は制限なし */
+function inspectionSpecNumber(raw) {
+    if (raw === null || raw === undefined) return null;
+    const text = String(raw).trim();
+    if (text === "" || text === "null" || text === "undefined") return null;
+    const n = Number(text);
+    return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * 規格外なら true。
+ * OK/NG の NG、または数値項目が上下限の外。
+ */
+function isInspectionValueOutOfSpec(value, item) {
+    if (value === null || value === undefined) return false;
+    const text = String(value).trim();
+    if (text === "") return false;
+    if (text.toUpperCase() === "NG") return true;
+    if (!item || item.type !== "numeric") return false;
+    const num = Number(text);
+    if (!Number.isFinite(num)) return false;
+    const min = inspectionSpecNumber(item.min_value);
+    const max = inspectionSpecNumber(item.max_value);
+    if (min !== null && num < min) return true;
+    if (max !== null && num > max) return true;
+    return false;
 }
 
 /** その日の点検結果が1件でも登録されているか（値が空でないもの） */
