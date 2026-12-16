@@ -56,6 +56,17 @@
     <button onclick="closeDialog()">閉じる</button>
 </div>
 
+<div id="copy-equipment-dialog" class="dialog hidden">
+    <h2>設備をコピー</h2>
+    <p id="copy-source-name" class="dialog-source"></p>
+    <label for="copy-count">増やす台数</label>
+    <select id="copy-count"></select>
+    <p id="copy-unit-preview" class="dialog-note"></p>
+    <p class="dialog-note">設備名と点検項目をそのままコピーします。号機は仮の番号です。管理番号は空になります。登録後に、名前・号機・管理番号を編集できます。</p>
+    <button id="copy-save-btn" type="button">コピーする</button>
+    <button type="button" onclick="closeCopyDialog()">閉じる</button>
+</div>
+
 <script src="../js/api.js?v=3"></script>
 
 <script>
@@ -77,6 +88,8 @@ console.log("equipments will load with safeDate:", safeDateForCall);
 applySelectedDateBanner("selected-date-banner", safeDateForCall);
 
 let editTargetId = null; // 編集対象ID
+let copyTarget = null;
+let currentEquipments = [];
 
 // 呼び出しは safeDateForCall を渡す
 loadEquipments(processId, safeDateForCall);
@@ -248,6 +261,8 @@ async function loadEquipments(processId, selectedDate) {
         equipments = await res.json();
     }
 
+    currentEquipments = equipments || [];
+
     // 結果を設備に紐づける
     const targetEquipments = equipments.map((eq) => {
         const todays = resultsByEquipment[String(eq.id)] || [];
@@ -298,6 +313,7 @@ async function loadEquipments(processId, selectedDate) {
                     ${status.text}
                 </div>
                 ${skipCheckboxHtml}
+                <button type="button" class="equip-copy-btn">コピーして増やす</button>
             </div>
 
             <button class="edit-btn" data-id="${eq.id}">✎</button>
@@ -341,7 +357,7 @@ async function loadEquipments(processId, selectedDate) {
 
         // ▼ カードクリック
         card.onclick = (e) => {
-            if (e.target.closest(".equip-skip-row")) return;
+            if (e.target.closest(".equip-skip-row") || e.target.closest(".equip-copy-btn")) return;
             const dateParam = safeDate ? `&date=${encodeURIComponent(safeDate)}` : "";
             location.href =
                 `./equipment_detail.html?equipment_id=${encodeURIComponent(eq.id)}&process_id=${encodeURIComponent(processId || "")}&department_id=${encodeURIComponent(departmentId || "")}${dateParam}`;
@@ -357,6 +373,14 @@ async function loadEquipments(processId, selectedDate) {
 
             const ok = await deleteEquipment(eq.id);
             if (ok) loadEquipments(processId, safeDateForCall);
+        });
+
+        const copyBtn = card.querySelector(".equip-copy-btn");
+        copyBtn.addEventListener("mousedown", (e) => e.stopPropagation());
+        copyBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            openCopyDialog(eq);
         });
 
         // ▼ 編集
@@ -454,6 +478,79 @@ async function updateEquipment() {
 
 function closeDialog() {
     document.getElementById("add-equipment-dialog").classList.add("hidden");
+}
+
+const copyCountSelect = document.getElementById("copy-count");
+for (let i = 1; i <= 20; i++) {
+    const option = document.createElement("option");
+    option.value = String(i);
+    option.textContent = `${i}台`;
+    copyCountSelect.appendChild(option);
+}
+copyCountSelect.addEventListener("change", updateCopyPreview);
+
+function provisionalUnitNumbers(count) {
+    const used = new Set();
+    for (const eq of currentEquipments) {
+        const matched = String(eq.unit_no || "").trim().match(/^仮(\d+)$/);
+        if (matched) used.add(Number(matched[1]));
+    }
+    const numbers = [];
+    let n = 1;
+    while (numbers.length < count) {
+        if (!used.has(n)) {
+            numbers.push(`仮${n}`);
+            used.add(n);
+        }
+        n += 1;
+    }
+    return numbers;
+}
+
+function updateCopyPreview() {
+    const count = Number(copyCountSelect.value) || 1;
+    const units = provisionalUnitNumbers(count);
+    document.getElementById("copy-unit-preview").textContent =
+        `号機: ${units.join("、")}（あとから変更できます）`;
+}
+
+function openCopyDialog(eq) {
+    copyTarget = eq;
+    document.getElementById("copy-source-name").textContent = eq.name || "";
+    copyCountSelect.value = "1";
+    updateCopyPreview();
+    document.getElementById("copy-equipment-dialog").classList.remove("hidden");
+}
+
+function closeCopyDialog() {
+    copyTarget = null;
+    document.getElementById("copy-equipment-dialog").classList.add("hidden");
+}
+
+document.getElementById("copy-save-btn").onclick = copyEquipments;
+
+async function copyEquipments() {
+    if (!copyTarget) return;
+    const count = Number(copyCountSelect.value);
+    const btn = document.getElementById("copy-save-btn");
+    btn.disabled = true;
+    try {
+        const res = await fetch(`${API_BASE}/equipments/${encodeURIComponent(copyTarget.id)}/copy`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ count }),
+        });
+        if (!res.ok) {
+            alert(await _apiErrorMessage(res, "コピーに失敗しました"));
+            return;
+        }
+        closeCopyDialog();
+        loadEquipments(processId, safeDateForCall);
+    } catch (err) {
+        alert("コピーに失敗しました。\n" + (err.message || err));
+    } finally {
+        btn.disabled = false;
+    }
 }
 
 /* -------------------------

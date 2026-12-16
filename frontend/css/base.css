@@ -197,6 +197,20 @@ p {
     color: var(--color-text);
 }
 
+.dialog-note {
+    margin: 14px 0 0;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.55;
+    color: var(--color-text-muted);
+}
+
+.dialog-source {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+}
+
 .dialog-check-row {
     display: flex !important;
     align-items: center;

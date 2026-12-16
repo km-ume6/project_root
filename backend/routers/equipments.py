@@ -2,6 +2,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 from datetime import date, datetime, timedelta
 from typing import Optional, List
+import re
 from backend.db_connector import get_connection
 from fastapi import Body
 
@@ -16,6 +17,10 @@ class EquipmentUsageCreate(BaseModel):
 class EquipmentSkipCreate(BaseModel):
     equipment_id: int
     date: date
+
+
+class EquipmentCopyCreate(BaseModel):
+    count: int
 
 
 def _ensure_equipment_day_skip_table(cursor):
@@ -108,6 +113,108 @@ def add_equipment(
     return {"status": "ok", "equipment_id": new_id}
 
 
+def _provisional_unit_numbers(existing_units, count: int) -> list:
+    """同じ工程内の「仮1」「仮2」…と重ならない号機を、若い番号から返す。"""
+    used = set()
+    for raw in existing_units:
+        text = str(raw or "").strip()
+        matched = re.fullmatch(r"仮(\d+)", text)
+        if matched:
+            used.add(int(matched.group(1)))
+    numbers = []
+    n = 1
+    while len(numbers) < count:
+        if n not in used:
+            numbers.append(f"仮{n}")
+            used.add(n)
+        n += 1
+    return numbers
+
+
+# ================================
+# POST：設備をコピー（点検項目も複製。号機は仮番号）
+# ================================
+@router.post("/{equipment_id}/copy")
+def copy_equipment(equipment_id: int, body: EquipmentCopyCreate):
+    if body.count < 1 or body.count > 20:
+        raise HTTPException(status_code=400, detail="増やす台数は1〜20で指定してください")
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    _ensure_default_skip_column(cursor)
+
+    try:
+        cursor.execute("""
+            SELECT process_id, name, default_skip, sort_order
+            FROM equipments
+            WHERE id = ?
+        """, (equipment_id,))
+        src = cursor.fetchone()
+        if not src:
+            raise HTTPException(status_code=404, detail="設備が見つかりません")
+
+        process_id, name, default_skip, sort_order = src
+        sort_order = int(sort_order or 0)
+
+        cursor.execute("""
+            SELECT name, type, unit, min_value, max_value
+            FROM inspection_items
+            WHERE equipment_id = ?
+            ORDER BY id
+        """, (equipment_id,))
+        items = cursor.fetchall()
+
+        cursor.execute("""
+            SELECT unit_no
+            FROM equipments
+            WHERE process_id = ?
+        """, (process_id,))
+        unit_nos = _provisional_unit_numbers(
+            [row[0] for row in cursor.fetchall()],
+            body.count,
+        )
+
+        # 既存設備の並びは維持し、コピー元より後ろだけ空けて新設備を差し込む
+        cursor.execute("""
+            UPDATE equipments
+            SET sort_order = sort_order + ?
+            WHERE process_id = ? AND sort_order > ?
+        """, (body.count, process_id, sort_order))
+
+        created = []
+        for offset, unit_no in enumerate(unit_nos, start=1):
+            cursor.execute("""
+                INSERT INTO equipments
+                    (process_id, name, unit_no, management_no, default_skip, sort_order)
+                OUTPUT INSERTED.id
+                VALUES (?, ?, ?, NULL, ?, ?)
+            """, (process_id, name, unit_no, 1 if default_skip else 0, sort_order + offset))
+            new_id = cursor.fetchone()[0]
+            for item in items:
+                cursor.execute("""
+                    INSERT INTO inspection_items
+                        (equipment_id, name, type, unit, min_value, max_value)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """, (new_id, item[0], item[1], item[2], item[3], item[4]))
+            created.append({"id": new_id, "name": name, "unit_no": unit_no})
+
+        conn.commit()
+        return {
+            "status": "ok",
+            "item_count": len(items),
+            "created": created,
+        }
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cursor.close()
+        conn.close()
+
+
 # ================================
 # GET：設備一覧取得
 # ================================
@@ -142,6 +249,317 @@ def get_equipments(process_id: int):
     conn.close()
 
     return result
+
+
+def _fmt_date(dt) -> str:
+    return dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
+
+
+def _fetch_equipments_list(cursor, process_id: int) -> list:
+    cursor.execute("""
+        SELECT id, name, unit_no, management_no, sort_order, default_skip
+        FROM equipments
+        WHERE process_id = ?
+        ORDER BY sort_order
+    """, (process_id,))
+    return [
+        {
+            "id": row[0],
+            "name": row[1],
+            "unit_no": row[2],
+            "management_no": row[3],
+            "sort_order": row[4],
+            "default_skip": _row_default_skip(row, 5),
+        }
+        for row in cursor.fetchall()
+    ]
+
+
+def _fetch_items_by_process(cursor, process_id: int) -> list:
+    cursor.execute("""
+        SELECT i.id, i.equipment_id, i.name, i.type, i.min_value, i.max_value
+        FROM inspection_items i
+        INNER JOIN equipments e ON e.id = i.equipment_id
+        WHERE e.process_id = ?
+        ORDER BY i.equipment_id, i.id
+    """, (process_id,))
+    return [
+        {
+            "id": row[0],
+            "equipment_id": row[1],
+            "name": row[2],
+            "type": row[3],
+            "min_value": row[4],
+            "max_value": row[5],
+        }
+        for row in cursor.fetchall()
+    ]
+
+
+def _fetch_results_by_process(cursor, process_id: int, d_from: date, d_to: date) -> list:
+    cursor.execute("""
+        SELECT r.id, r.equipment_id, r.item_id, r.date, r.value
+        FROM inspection_results r
+        INNER JOIN equipments e ON e.id = r.equipment_id
+        WHERE e.process_id = ? AND r.date >= ? AND r.date <= ?
+        ORDER BY r.date, r.equipment_id, r.id
+    """, (process_id, d_from, d_to))
+    return [
+        {
+            "id": row[0],
+            "equipment_id": row[1],
+            "item_id": row[2],
+            "date": _fmt_date(row[3]),
+            "value": row[4],
+        }
+        for row in cursor.fetchall()
+    ]
+
+
+def _fetch_skips_range(cursor, process_id: int, d_from: date, d_to: date) -> list:
+    cursor.execute("""
+        SELECT s.equipment_id, s.skip_date
+        FROM equipment_day_skip s
+        INNER JOIN equipments e ON e.id = s.equipment_id
+        WHERE e.process_id = ? AND s.skip_date >= ? AND s.skip_date <= ?
+    """, (process_id, d_from, d_to))
+    return [
+        {"equipment_id": row[0], "date": _fmt_date(row[1])}
+        for row in cursor.fetchall()
+    ]
+
+
+def _fetch_uses_range(cursor, process_id: int, d_from: date, d_to: date) -> list:
+    cursor.execute("""
+        SELECT u.equipment_id, u.use_date
+        FROM equipment_day_use u
+        INNER JOIN equipments e ON e.id = u.equipment_id
+        WHERE e.process_id = ? AND u.use_date >= ? AND u.use_date <= ?
+    """, (process_id, d_from, d_to))
+    return [
+        {"equipment_id": row[0], "date": _fmt_date(row[1])}
+        for row in cursor.fetchall()
+    ]
+
+
+def _fetch_day_bundle_sets(cursor, process_id: int, target: date):
+    """設備・結果・skip・use を1往復で取得"""
+    cursor.execute("""
+        SELECT id, name, unit_no, management_no, sort_order, default_skip
+        FROM equipments
+        WHERE process_id = ?
+        ORDER BY sort_order;
+
+        SELECT r.id, r.equipment_id, r.item_id, r.date, r.value
+        FROM inspection_results r
+        INNER JOIN equipments e ON e.id = r.equipment_id
+        WHERE e.process_id = ? AND r.date = ?
+        ORDER BY r.equipment_id, r.id;
+
+        SELECT s.equipment_id, s.skip_date
+        FROM equipment_day_skip s
+        INNER JOIN equipments e ON e.id = s.equipment_id
+        WHERE e.process_id = ? AND s.skip_date = ?;
+
+        SELECT u.equipment_id, u.use_date
+        FROM equipment_day_use u
+        INNER JOIN equipments e ON e.id = u.equipment_id
+        WHERE e.process_id = ? AND u.use_date = ?;
+    """, (process_id, process_id, target, process_id, target, process_id, target))
+
+    equipments = [
+        {
+            "id": row[0],
+            "name": row[1],
+            "unit_no": row[2],
+            "management_no": row[3],
+            "sort_order": row[4],
+            "default_skip": _row_default_skip(row, 5),
+        }
+        for row in cursor.fetchall()
+    ]
+    cursor.nextset()
+    results = [
+        {
+            "id": row[0],
+            "equipment_id": row[1],
+            "item_id": row[2],
+            "date": _fmt_date(row[3]),
+            "value": row[4],
+        }
+        for row in cursor.fetchall()
+    ]
+    cursor.nextset()
+    skips = [
+        {"equipment_id": row[0], "date": _fmt_date(row[1])}
+        for row in cursor.fetchall()
+    ]
+    cursor.nextset()
+    uses = [
+        {"equipment_id": row[0], "date": _fmt_date(row[1])}
+        for row in cursor.fetchall()
+    ]
+    return equipments, results, skips, uses
+
+
+def _fetch_calendar_bundle_sets(cursor, process_id: int, d_from: date, d_to: date):
+    """カレンダー用データを1往復で取得"""
+    cursor.execute("""
+        SELECT id, name, unit_no, management_no, sort_order, default_skip
+        FROM equipments
+        WHERE process_id = ?
+        ORDER BY sort_order;
+
+        SELECT i.id, i.equipment_id, i.name, i.type, i.min_value, i.max_value
+        FROM inspection_items i
+        INNER JOIN equipments e ON e.id = i.equipment_id
+        WHERE e.process_id = ?
+        ORDER BY i.equipment_id, i.id;
+
+        SELECT r.id, r.equipment_id, r.item_id, r.date, r.value
+        FROM inspection_results r
+        INNER JOIN equipments e ON e.id = r.equipment_id
+        WHERE e.process_id = ? AND r.date >= ? AND r.date <= ?
+        ORDER BY r.date, r.equipment_id, r.id;
+
+        SELECT s.equipment_id, s.skip_date
+        FROM equipment_day_skip s
+        INNER JOIN equipments e ON e.id = s.equipment_id
+        WHERE e.process_id = ? AND s.skip_date >= ? AND s.skip_date <= ?;
+
+        SELECT u.equipment_id, u.use_date
+        FROM equipment_day_use u
+        INNER JOIN equipments e ON e.id = u.equipment_id
+        WHERE e.process_id = ? AND u.use_date >= ? AND u.use_date <= ?;
+    """, (
+        process_id,
+        process_id,
+        process_id, d_from, d_to,
+        process_id, d_from, d_to,
+        process_id, d_from, d_to,
+    ))
+
+    equipments = [
+        {
+            "id": row[0],
+            "name": row[1],
+            "unit_no": row[2],
+            "management_no": row[3],
+            "sort_order": row[4],
+            "default_skip": _row_default_skip(row, 5),
+        }
+        for row in cursor.fetchall()
+    ]
+    cursor.nextset()
+    items = [
+        {
+            "id": row[0],
+            "equipment_id": row[1],
+            "name": row[2],
+            "type": row[3],
+            "min_value": row[4],
+            "max_value": row[5],
+        }
+        for row in cursor.fetchall()
+    ]
+    cursor.nextset()
+    results = [
+        {
+            "id": row[0],
+            "equipment_id": row[1],
+            "item_id": row[2],
+            "date": _fmt_date(row[3]),
+            "value": row[4],
+        }
+        for row in cursor.fetchall()
+    ]
+    cursor.nextset()
+    skips = [
+        {"equipment_id": row[0], "date": _fmt_date(row[1])}
+        for row in cursor.fetchall()
+    ]
+    cursor.nextset()
+    uses = [
+        {"equipment_id": row[0], "date": _fmt_date(row[1])}
+        for row in cursor.fetchall()
+    ]
+    return equipments, items, results, skips, uses
+
+
+# ================================
+# カレンダー用：工程×期間のデータを1回で返す
+# ================================
+@router.get("/calendar_bundle")
+def get_calendar_bundle(
+    process_id: int,
+    from_date: str = Query(..., alias="from"),
+    to_date: str = Query(..., alias="to"),
+):
+    d_from = _parse_ymd(from_date)
+    d_to = _parse_ymd(to_date)
+    if d_to < d_from:
+        raise HTTPException(status_code=400, detail="'to' must be >= 'from'")
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    _ensure_schema_once(conn, cursor)
+
+    today = date.today()
+    auto_applied: list = []
+    if d_from <= today <= d_to:
+        auto_applied = _apply_auto_skip_from_previous_day(cursor, process_id, today)
+        if auto_applied:
+            conn.commit()
+
+    equipments, items, results, skips, uses = _fetch_calendar_bundle_sets(
+        cursor, process_id, d_from, d_to
+    )
+
+    cursor.close()
+    conn.close()
+
+    return {
+        "equipments": equipments,
+        "items": items,
+        "results": results,
+        "skips": skips,
+        "uses": uses,
+        "auto_applied_equipment_ids": auto_applied,
+    }
+
+
+# ================================
+# 設備一覧用：工程×1日のデータを1回で返す
+# ================================
+@router.get("/day_bundle")
+def get_day_bundle(
+    process_id: int,
+    date_str: str = Query(..., alias="date"),
+):
+    target = _parse_ymd(date_str)
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    _ensure_schema_once(conn, cursor)
+
+    auto_applied: list = []
+    if target == date.today():
+        auto_applied = _apply_auto_skip_from_previous_day(cursor, process_id, target)
+        if auto_applied:
+            conn.commit()
+
+    equipments, results, skips, uses = _fetch_day_bundle_sets(cursor, process_id, target)
+
+    cursor.close()
+    conn.close()
+
+    return {
+        "equipments": equipments,
+        "results": results,
+        "skips": skips,
+        "uses": uses,
+        "auto_applied_equipment_ids": auto_applied,
+    }
 
 
 # ================================
@@ -267,42 +685,69 @@ def _is_equipment_skipped_on_date(eq: dict, skip_ids: set, use_ids: set) -> bool
 
 
 def _apply_auto_skip_from_previous_day(cursor, process_id: int, target: date) -> list:
-    """前日が点検対象かつ未点検だった設備を、当日「使用しない」に自動登録する"""
+    """前日が点検対象かつ未点検だった設備を、当日「使用しない」に自動登録する（1クエリ化）"""
     prev = target - timedelta(days=1)
-    prev_skips = _fetch_day_id_set(cursor, "equipment_day_skip", "skip_date", process_id, prev)
-    prev_uses = _fetch_day_id_set(cursor, "equipment_day_use", "use_date", process_id, prev)
-    today_skips = _fetch_day_id_set(cursor, "equipment_day_skip", "skip_date", process_id, target)
-    today_uses = _fetch_day_id_set(cursor, "equipment_day_use", "use_date", process_id, target)
 
-    cursor.execute(
-        "SELECT id, default_skip FROM equipments WHERE process_id = ?",
-        (process_id,),
-    )
-    equipments = [{"id": row[0], "default_skip": bool(row[1])} for row in cursor.fetchall()]
+    cursor.execute("""
+        INSERT INTO equipment_day_skip (equipment_id, skip_date)
+        OUTPUT INSERTED.equipment_id
+        SELECT e.id, ?
+        FROM equipments e
+        WHERE e.process_id = ?
+          AND ISNULL(e.default_skip, 0) = 0
+          AND NOT EXISTS (
+              SELECT 1 FROM equipment_day_use u
+              WHERE u.equipment_id = e.id AND u.use_date = ?
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM equipment_day_skip s
+              WHERE s.equipment_id = e.id AND s.skip_date = ?
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM inspection_results r
+              WHERE r.equipment_id = e.id AND r.date = ?
+                AND r.value IS NOT NULL
+                AND LTRIM(RTRIM(CAST(r.value AS NVARCHAR(4000)))) <> ''
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM inspection_results r
+              WHERE r.equipment_id = e.id AND r.date = ?
+                AND r.value IS NOT NULL
+                AND LTRIM(RTRIM(CAST(r.value AS NVARCHAR(4000)))) <> ''
+          )
+          -- 前日は点検対象だった（スキップ扱いではなかった）
+          AND (
+              EXISTS (
+                  SELECT 1 FROM equipment_day_use u
+                  WHERE u.equipment_id = e.id AND u.use_date = ?
+              )
+              OR NOT EXISTS (
+                  SELECT 1 FROM equipment_day_skip s
+                  WHERE s.equipment_id = e.id AND s.skip_date = ?
+              )
+          )
+    """, (target, process_id, target, target, target, prev, prev, prev))
 
-    applied = []
-    for eq in equipments:
-        eid = eq["id"]
-        if _is_equipment_skipped_on_date(eq, prev_skips, prev_uses):
-            continue
-        if _has_inspection_results_on_date(cursor, eid, prev):
-            continue
-        if _has_inspection_results_on_date(cursor, eid, target):
-            continue
-        if eid in today_uses:
-            continue
-        if _is_equipment_skipped_on_date(eq, today_skips, today_uses):
-            continue
-        if eid in today_skips:
-            continue
+    return [row[0] for row in cursor.fetchall()]
 
-        cursor.execute("""
-            INSERT INTO equipment_day_skip (equipment_id, skip_date)
-            VALUES (?, ?)
-        """, (eid, target))
-        applied.append(eid)
 
-    return applied
+_schema_ready = False
+_schema_lock = __import__("threading").Lock()
+
+
+def _ensure_schema_once(conn, cursor):
+    """CREATE/ALTER チェックはプロセス内で1回だけ（毎回の往復を避ける）"""
+    global _schema_ready
+    if _schema_ready:
+        return
+    with _schema_lock:
+        if _schema_ready:
+            return
+        _ensure_default_skip_column(cursor)
+        _ensure_equipment_day_skip_table(cursor)
+        _ensure_equipment_day_use_table(cursor)
+        _commit_schema(conn, cursor)
+        _schema_ready = True
 
 
 @router.post("/equipment_skip/auto_from_previous_day")
