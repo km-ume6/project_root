@@ -25,14 +25,20 @@ app.add_middleware(
 )
 
 # API ルーター（静的ファイルより先に登録）
-app.include_router(locations.router)
-app.include_router(departments.router)
-app.include_router(processes.router)
-app.include_router(equipments.router)
-app.include_router(inspection_items.router)
-app.include_router(inspection_records.router)
-app.include_router(inspection_results.router)
-
+# app.include_router(locations.router)
+# app.include_router(departments.router)
+# app.include_router(processes.router)
+# app.include_router(equipments.router)
+# app.include_router(inspection_items.router)
+# app.include_router(inspection_records.router)
+# app.include_router(inspection_results.router)
+app.include_router(locations.router, prefix="/api")
+app.include_router(departments.router, prefix="/api")
+app.include_router(processes.router, prefix="/api")
+app.include_router(equipments.router, prefix="/api")
+app.include_router(inspection_items.router, prefix="/api")
+app.include_router(inspection_records.router, prefix="/api")
+app.include_router(inspection_results.router, prefix="/api")
 
 @app.on_event("startup")
 def warm_db_pool():
