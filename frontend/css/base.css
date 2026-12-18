@@ -179,7 +179,9 @@ p {
     box-shadow: var(--shadow-lg);
     border: 1px solid var(--color-border);
     z-index: 10000;
-    width: min(380px, calc(100vw - 32px));
+    width: min(420px, calc(100vw - 32px));
+    max-height: calc(100vh - 32px);
+    overflow: auto;
 }
 
 .dialog h2 {
@@ -237,6 +239,13 @@ p {
     font-size: 15px;
     font-family: inherit;
     background: #fafbfc;
+}
+
+.dialog select.total-source-select {
+    height: auto;
+    max-height: 11rem;
+    padding: 4px 8px;
+    overflow-y: auto;
 }
 
 .dialog button {

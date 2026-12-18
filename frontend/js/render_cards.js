@@ -33,9 +33,8 @@ async function loadLocations() {
     } catch (err) {
         console.error("拠点一覧の取得エラー:", err);
         if (status) status.textContent = "";
-        const entry = `${window.location.origin}/pages/locations.html`;
-        const detail = err?.message ? `<br>原因: ${err.message}` : "";
-        container.innerHTML = `<p style="color:#c00;">拠点一覧を読み込めませんでした。${detail}<br>次のURLで開いてください：<br><a href="${entry}">${entry}</a><br>（古いQRやブックマークのIPが合っていない可能性があります）</p>`;
+        const entry = `${window.location.protocol}//${window.location.hostname}:8000/pages/locations.html`;
+        container.innerHTML = `<p style="color:#c00;">拠点一覧を読み込めませんでした。<br>次のURLで開いてください：<br><a href="${entry}">${entry}</a><br>（古いQRやブックマークのIPが合っていない可能性があります）</p>`;
     }
 }
 
@@ -152,7 +151,7 @@ async function loadEquipments(process_id) {
 // ===============================
 // 点検項目カード（完全版）
 // ===============================
-function renderInspectionItemCard(item) {
+function renderInspectionItemCard(item, items) {
     const card = document.createElement("div");
     card.className = "item-card";
     card.dataset.id = item.id;
@@ -161,6 +160,14 @@ function renderInspectionItemCard(item) {
     if (item.type === "okng") bandClass = "band-okng";
     if (item.type === "numeric") bandClass = "band-numeric";
     if (item.type === "text") bandClass = "band-text";
+
+    let sub = "";
+    if (item.total_of_item_id) {
+        const source = (items || []).find((other) => Number(other.id) === Number(item.total_of_item_id));
+        sub = `累計: ${source ? source.name : "測定数"}`;
+        if (item.max_value != null && item.max_value !== "") sub += ` / 上限 ${item.max_value}`;
+        if (item.reset_at_limit) sub += " / 上限の翌日はリセット";
+    }
 
     card.innerHTML = `
         <button class="edit-btn" data-id="${item.id}">✎</button>
@@ -173,6 +180,7 @@ function renderInspectionItemCard(item) {
             <div class="item-sub"></div>
         </div>
     `;
+    card.querySelector(".item-sub").textContent = sub;
 
     return card;
 }
@@ -190,7 +198,7 @@ async function loadInspectionItems(equipmentId) {
     container.innerHTML = "";
 
     items.forEach(item => {
-        const card = renderInspectionItemCard(item);
+        const card = renderInspectionItemCard(item, items);
         container.appendChild(card);
     });
 }

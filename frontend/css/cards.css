@@ -274,6 +274,34 @@
     transform: scale(1.02);
 }
 
+.total-note {
+    margin-top: 6px;
+    font-size: 12px;
+    line-height: 1.45;
+    font-weight: 500;
+    color: var(--color-text-muted);
+}
+
+.total-reset-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.total-reset-row input {
+    width: 18px;
+    height: 18px;
+    margin: 0;
+}
+
+.numeric-input[readonly] {
+    background: #eef2f7;
+}
+
 .numeric-input,
 .item-input input[type="text"] {
     width: 100%;

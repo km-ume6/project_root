@@ -33,12 +33,14 @@ document.querySelectorAll(".keypad-grid button").forEach(btn => {
 document.getElementById("keypad-ok").onclick = () => {
     if (activeInput) {
         activeInput.value = document.getElementById("keypad-display").textContent;
+        activeInput.dispatchEvent(new Event("input", { bubbles: true }));
     }
     closeKeypad();
 };
 // ★ numeric-input をタップしたらテンキーを開く
 document.addEventListener("click", (e) => {
     if (e.target.classList.contains("numeric-input")) {
+        if (e.target.readOnly) return;
         e.preventDefault();
         openKeypad(e.target);
     }

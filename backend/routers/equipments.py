@@ -156,8 +156,10 @@ def copy_equipment(equipment_id: int, body: EquipmentCopyCreate):
         process_id, name, default_skip, sort_order = src
         sort_order = int(sort_order or 0)
 
+        from backend.routers.inspection_items import ensure_total_schema
+        ensure_total_schema(conn, cursor)
         cursor.execute("""
-            SELECT name, type, unit, min_value, max_value
+            SELECT id, name, type, unit, min_value, max_value, total_of_item_id, reset_at_limit
             FROM inspection_items
             WHERE equipment_id = ?
             ORDER BY id
@@ -190,12 +192,26 @@ def copy_equipment(equipment_id: int, body: EquipmentCopyCreate):
                 VALUES (?, ?, ?, NULL, ?, ?)
             """, (process_id, name, unit_no, 1 if default_skip else 0, sort_order + offset))
             new_id = cursor.fetchone()[0]
+            id_map = {}
             for item in items:
                 cursor.execute("""
                     INSERT INTO inspection_items
-                        (equipment_id, name, type, unit, min_value, max_value)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                """, (new_id, item[0], item[1], item[2], item[3], item[4]))
+                        (equipment_id, name, type, unit, min_value, max_value, total_of_item_id, reset_at_limit)
+                    OUTPUT INSERTED.id
+                    VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
+                """, (
+                    new_id, item[1], item[2], item[3], item[4], item[5],
+                    1 if item[7] else 0,
+                ))
+                id_map[item[0]] = cursor.fetchone()[0]
+            for item in items:
+                source_id = item[6]
+                if source_id and source_id in id_map:
+                    cursor.execute("""
+                        UPDATE inspection_items
+                        SET total_of_item_id = ?
+                        WHERE id = ?
+                    """, (id_map[source_id], id_map[item[0]]))
             created.append({"id": new_id, "name": name, "unit_no": unit_no})
 
         conn.commit()
@@ -961,6 +977,13 @@ def delete_equipment(equipment_id: int):
             "DELETE FROM inspection_results WHERE item_id IN (SELECT id FROM inspection_items WHERE equipment_id = ?)",
             (equipment_id,),
         )
+        try:
+            cursor.execute(
+                "DELETE FROM inspection_total_resets WHERE equipment_id = ?",
+                (equipment_id,),
+            )
+        except Exception:
+            pass
         cursor.execute(
             "DELETE FROM inspection_items WHERE equipment_id = ?",
             (equipment_id,),

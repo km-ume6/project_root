@@ -38,8 +38,22 @@
         <label>最小値</label>
         <input id="item-min" type="number">
 
-        <label>最大値</label>
+        <label>最大値（累計のときは上限）</label>
         <input id="item-max" type="number">
+
+        <label class="dialog-check-row">
+            <input type="checkbox" id="item-is-total" onchange="setTotalMode('item')">
+            累計にする
+        </label>
+        <div id="item-total-fields" class="hidden">
+            <label for="item-total-of">累計にする測定数</label>
+            <select id="item-total-of" class="total-source-select" size="6"></select>
+            <p class="dialog-note">直前の累計に当日の測定数を足します。最大値を超えると赤くなり、カレンダーは×になります。</p>
+            <label class="dialog-check-row">
+                <input type="checkbox" id="item-reset-at-limit">
+                上限に達した翌日から、累計を測定数だけにする
+            </label>
+        </div>
     </div>
 
     <button onclick="registerInspectionItem()">登録</button>
@@ -66,8 +80,22 @@
         <label>最小値</label>
         <input id="edit-item-min" type="number">
 
-        <label>最大値</label>
+        <label>最大値（累計のときは上限）</label>
         <input id="edit-item-max" type="number">
+
+        <label class="dialog-check-row">
+            <input type="checkbox" id="edit-item-is-total" onchange="setTotalMode('edit-item')">
+            累計にする
+        </label>
+        <div id="edit-item-total-fields" class="hidden">
+            <label for="edit-item-total-of">累計にする測定数</label>
+            <select id="edit-item-total-of" class="total-source-select" size="6"></select>
+            <p class="dialog-note">直前の累計に当日の測定数を足します。最大値を超えると赤くなり、カレンダーは×になります。</p>
+            <label class="dialog-check-row">
+                <input type="checkbox" id="edit-item-reset-at-limit">
+                上限に達した翌日から、累計を測定数だけにする
+            </label>
+        </div>
     </div>
 
     <button onclick="saveInspectionItem()">保存</button>
@@ -89,10 +117,51 @@
         loadInspectionItems(currentEquipmentId);
     }
 
+    function numberOrNull(value) {
+        if (value === "" || value == null) return null;
+        const number = Number(value);
+        return Number.isFinite(number) ? number : null;
+    }
+
+    function setTotalMode(prefix) {
+        const on = document.getElementById(`${prefix}-is-total`).checked;
+        document.getElementById(`${prefix}-total-fields`).classList.toggle("hidden", !on);
+    }
+
+    async function fillTotalSourceSelect(selectId, items, selectedId, selfId) {
+        const select = document.getElementById(selectId);
+        select.innerHTML = "";
+        const placeholder = document.createElement("option");
+        placeholder.value = "";
+        placeholder.textContent = "選択してください";
+        select.appendChild(placeholder);
+        for (const item of items) {
+            if (item.type !== "numeric") continue;
+            if (selfId && Number(item.id) === Number(selfId)) continue;
+            if (item.total_of_item_id && Number(item.id) !== Number(selfId)) continue;
+            const option = document.createElement("option");
+            option.value = String(item.id);
+            option.textContent = item.name;
+            option.title = item.name;
+            select.appendChild(option);
+        }
+        select.value = selectedId ? String(selectedId) : "";
+        if (selectedId && select.value !== String(selectedId)) select.value = "";
+        select.size = Math.min(6, Math.max(2, select.options.length || 2));
+    }
+
+    async function loadItemChoices() {
+        const res = await fetch(`${API_BASE}/inspection_items/?equipment_id=${encodeURIComponent(currentEquipmentId || "")}`);
+        return await res.json();
+    }
+
     // 編集ダイアログを開く
     async function openEditInspectionItemDialog(itemId) {
-        const res = await fetch(`${API_BASE}/inspection_items/${itemId}`);
-        const item = await res.json();
+        const [itemRes, items] = await Promise.all([
+            fetch(`${API_BASE}/inspection_items/${itemId}`),
+            loadItemChoices(),
+        ]);
+        const item = await itemRes.json();
 
         document.getElementById("edit-item-id").value = item.id;
         document.getElementById("edit-item-name").value = item.name;
@@ -100,8 +169,12 @@
 
         if (item.type === "numeric") {
             document.getElementById("edit-numeric-fields").classList.remove("hidden");
-            document.getElementById("edit-item-min").value = item.min_value;
-            document.getElementById("edit-item-max").value = item.max_value;
+            document.getElementById("edit-item-min").value = item.min_value ?? "";
+            document.getElementById("edit-item-max").value = item.max_value ?? "";
+            document.getElementById("edit-item-is-total").checked = !!item.total_of_item_id;
+            document.getElementById("edit-item-reset-at-limit").checked = !!item.reset_at_limit;
+            await fillTotalSourceSelect("edit-item-total-of", items, item.total_of_item_id, item.id);
+            setTotalMode("edit-item");
         } else {
             document.getElementById("edit-numeric-fields").classList.add("hidden");
         }
@@ -118,21 +191,38 @@
         let min = null;
         let max = null;
 
+        let totalOf = null;
+        let resetAtLimit = false;
+
         if (type === "numeric") {
-            min = document.getElementById("edit-item-min").value;
-            max = document.getElementById("edit-item-max").value;
+            min = numberOrNull(document.getElementById("edit-item-min").value);
+            max = numberOrNull(document.getElementById("edit-item-max").value);
+            if (document.getElementById("edit-item-is-total").checked) {
+                totalOf = numberOrNull(document.getElementById("edit-item-total-of").value);
+                resetAtLimit = document.getElementById("edit-item-reset-at-limit").checked;
+                if (!totalOf) {
+                    alert("累計にする測定数を選んでください");
+                    return;
+                }
+            }
         }
 
-        await fetch(`${API_BASE}/inspection_items/${id}`, {
+        const res = await fetch(`${API_BASE}/inspection_items/${id}`, {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
                 name,
                 type,
                 min_value: min,
-                max_value: max
+                max_value: max,
+                total_of_item_id: totalOf,
+                reset_at_limit: resetAtLimit
             })
         });
+        if (!res.ok) {
+            alert(await _apiErrorMessage(res, "点検項目の保存に失敗しました"));
+            return;
+        }
 
         closeDialog();
         loadInspectionItems(currentEquipmentId);
@@ -146,27 +236,49 @@
         let min = null;
         let max = null;
 
+        let totalOf = null;
+        let resetAtLimit = false;
+
         if (type === "numeric") {
-            min = document.getElementById("item-min").value;
-            max = document.getElementById("item-max").value;
+            min = numberOrNull(document.getElementById("item-min").value);
+            max = numberOrNull(document.getElementById("item-max").value);
+            if (document.getElementById("item-is-total").checked) {
+                totalOf = numberOrNull(document.getElementById("item-total-of").value);
+                resetAtLimit = document.getElementById("item-reset-at-limit").checked;
+                if (!totalOf) {
+                    alert("累計にする測定数を選んでください");
+                    return;
+                }
+            }
         }
 
-        await fetch(`${API_BASE}/inspection_items/`, {
+        const res = await fetch(`${API_BASE}/inspection_items/`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-                equipment_id: currentEquipmentId,
+                equipment_id: Number(currentEquipmentId),
                 name,
                 type,
                 min_value: min,
-                max_value: max
+                max_value: max,
+                total_of_item_id: totalOf,
+                reset_at_limit: resetAtLimit
             })
         });
+        if (!res.ok) {
+            alert(await _apiErrorMessage(res, "点検項目の登録に失敗しました"));
+            return;
+        }
 
         closeDialog();
         // 入力欄をクリア
         document.getElementById("item-name").value = "";
         document.getElementById("item-type").value = "okng";
+        document.getElementById("item-min").value = "";
+        document.getElementById("item-max").value = "";
+        document.getElementById("item-is-total").checked = false;
+        document.getElementById("item-reset-at-limit").checked = false;
+        setTotalMode("item");
         document.getElementById("numeric-fields").classList.add("hidden");
         loadInspectionItems(currentEquipmentId);
     }
@@ -202,7 +314,12 @@
     }
 
     // 追加ボタン
-    document.getElementById("add-item-btn").onclick = () => {
+    document.getElementById("add-item-btn").onclick = async () => {
+        const items = await loadItemChoices();
+        await fillTotalSourceSelect("item-total-of", items, "", null);
+        document.getElementById("item-is-total").checked = false;
+        document.getElementById("item-reset-at-limit").checked = false;
+        setTotalMode("item");
         document.getElementById("add-item-dialog").classList.remove("hidden");
     };
 

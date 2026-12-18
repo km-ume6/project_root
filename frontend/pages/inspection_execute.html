@@ -50,11 +50,78 @@ async function loadSavedResults() {
 // ===============================
 // 点検項目を読み込む
 // ===============================
-async function loadInspectionItems() {
-    const res = await fetch(`${API_BASE}/inspection_items/?equipment_id=${equipmentId}`);
-    const items = await res.json();
+let totalContexts = [];
 
-    const saved = await loadSavedResults();   // 保存済みデータ
+function parseTotalNumber(value) {
+    if (value == null) return null;
+    const text = String(value).trim();
+    if (text === "") return null;
+    const number = Number(text);
+    return Number.isFinite(number) ? number : null;
+}
+
+function formatTotal(number) {
+    const rounded = Math.round(number * 1000000) / 1000000;
+    if (Math.abs(rounded - Math.round(rounded)) < 1e-9) return String(Math.round(rounded));
+    return String(rounded);
+}
+
+function refreshTotals() {
+    for (const ctx of totalContexts) {
+        const card = document.querySelector(`.item-card[data-id="${ctx.item_id}"]`);
+        const source = document.querySelector(`.item-card[data-id="${ctx.source_item_id}"] .numeric-input`);
+        if (!card || !source) continue;
+        const input = card.querySelector(".numeric-input");
+        const note = card.querySelector(".total-note");
+        const resetBox = card.querySelector(".total-reset");
+        if (!input || !note || !resetBox) continue;
+
+        const count = parseTotalNumber(source.value);
+        const previous = parseTotalNumber(ctx.previous_value);
+        const limit = parseTotalNumber(ctx.limit);
+        const autoReset = !!ctx.reset_at_limit && previous != null && limit != null && previous >= limit;
+
+        if (count == null) {
+            if (previous == null && !resetBox.checked) {
+                input.readOnly = false;
+                note.textContent = "直前の累計が無いので、最初の累計は手入力です。";
+            } else {
+                input.value = "";
+                input.readOnly = true;
+                note.textContent = "測定数を入れると累計が入ります。";
+            }
+            paintNumericCard(card);
+            continue;
+        }
+
+        if (resetBox.checked || autoReset) {
+            input.value = formatTotal(count);
+            input.readOnly = true;
+            note.textContent = autoReset && !resetBox.checked
+                ? "上限に達しているため、この日の累計は測定数だけです。"
+                : "この日はリセットし、累計は測定数だけです。";
+        } else if (previous == null) {
+            input.readOnly = false;
+            note.textContent = "直前の累計が無いので、最初の累計は手入力です。";
+        } else {
+            input.value = formatTotal(previous + count);
+            input.readOnly = true;
+            note.textContent = limit == null
+                ? `直前の累計 ${formatTotal(previous)} 回に、当日 ${formatTotal(count)} 回を足しています。`
+                : `直前の累計 ${formatTotal(previous)} 回に、当日 ${formatTotal(count)} 回を足しています。上限は ${formatTotal(limit)} 回です。`;
+        }
+        paintNumericCard(card);
+    }
+}
+
+async function loadInspectionItems() {
+    const [itemsRes, saved, contextRes] = await Promise.all([
+        fetch(`${API_BASE}/inspection_items/?equipment_id=${equipmentId}`),
+        loadSavedResults(),
+        fetch(`${API_BASE}/inspection_results/total_context?equipment_id=${encodeURIComponent(equipmentId)}&date=${encodeURIComponent(targetDate)}`),
+    ]);
+    const items = await itemsRes.json();
+    totalContexts = contextRes.ok ? await contextRes.json() : [];
     console.log("saved results:", saved);
 
     const container = document.getElementById("item-container");
@@ -67,6 +134,7 @@ async function loadInspectionItems() {
         card.className = "item-card";
         card.dataset.id = item.id;
         card.dataset.type = item.type;
+        if (item.total_of_item_id) card.dataset.totalOf = item.total_of_item_id;
 
         let inputHtml = "";
 
@@ -80,6 +148,9 @@ async function loadInspectionItems() {
         }
 
         if (item.type === "numeric") {
+            const totalHtml = item.total_of_item_id
+                ? `<label class="total-reset-row"><input type="checkbox" class="total-reset"> この日は累計をリセット</label><div class="total-note"></div>`
+                : "";
             inputHtml = `
                 <input 
                     type="number"
@@ -88,8 +159,9 @@ async function loadInspectionItems() {
                     step="any"
                     placeholder="0"
                     autocomplete="off"
-                    data-min="${item.min_value}"
-                    data-max="${item.max_value}">
+                    data-min="${item.min_value ?? ""}"
+                    data-max="${item.max_value ?? ""}">
+                ${totalHtml}
             `;
         }
 
@@ -124,6 +196,13 @@ async function loadInspectionItems() {
             applySavedValue(card, item.type, savedItem.value);
         }
     });
+
+    for (const ctx of totalContexts) {
+        const card = document.querySelector(`.item-card[data-id="${ctx.item_id}"]`);
+        const resetBox = card ? card.querySelector(".total-reset") : null;
+        if (resetBox) resetBox.checked = !!ctx.reset_today;
+    }
+    refreshTotals();
 }
 // ===============================
 // 保存済みの値を UI に反映
@@ -219,7 +298,7 @@ document.getElementById("saveBtn").onclick = async () => {
         }
 
         if (type === "numeric") {
-            value = card.querySelector("input").value;
+            value = card.querySelector(".numeric-input").value;
         }
 
         if (type === "text") {
@@ -230,12 +309,33 @@ document.getElementById("saveBtn").onclick = async () => {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-                equipment_id: equipmentId,
-                item_id: itemId,
+                equipment_id: Number(equipmentId),
+                item_id: Number(itemId),
                 date: targetDate,
                 value: value
             })
         });
+    }
+
+    if (totalContexts.length > 0) {
+        const resetItemIds = [...document.querySelectorAll(".item-card")]
+            .filter((card) => card.querySelector(".total-reset")?.checked)
+            .map((card) => Number(card.dataset.id));
+        const totalRes = await fetch(`${API_BASE}/inspection_results/apply_totals`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                equipment_id: Number(equipmentId),
+                date: targetDate,
+                reset_item_ids: resetItemIds,
+            }),
+        });
+        if (!totalRes.ok) {
+            alert(await _apiErrorMessage(totalRes, "累計の計算に失敗しました"));
+            saveBtn.disabled = false;
+            saveBtn.textContent = "保存する";
+            return;
+        }
     }
 
     alert("点検結果を保存しました");
@@ -308,6 +408,12 @@ document.addEventListener("input", (e) => {
     if (!e.target.classList.contains("numeric-input")) return;
 
     paintNumericCard(e.target.closest(".item-card"));
+    refreshTotals();
+});
+
+document.addEventListener("change", (e) => {
+    if (!e.target.classList.contains("total-reset")) return;
+    refreshTotals();
 });
 
 
